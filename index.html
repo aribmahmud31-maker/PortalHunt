@@ -264,6 +264,8 @@ let viewerSpace = null;
 let hitSource = null;
 let latestHit = null;
 let worldAnchor = null;
+let manualPlacement = false;
+let usingFloorSpace = false;
 let portalPlaced = false;
 let missionStarted = false;
 let score = 0;
@@ -290,7 +292,7 @@ function showGameplayUI() {
 }
 function resetGame() {
   portalPlaced = false; missionStarted = false; score = 0; targetIndex = -1;
-  collected = new Set(); latestHit = null; previewMissionArmed = false;
+  collected = new Set(); latestHit = null; previewMissionArmed = false; manualPlacement = false;
   portal.visible = false; reticle.visible = false;
   chests.forEach(chest => { chest.visible = false; chest.scale.setScalar(1); });
   ui.place.style.display = 'none'; ui.previewEnter.style.display = 'none'; ui.collect.style.display = 'none';
@@ -329,16 +331,33 @@ function placePortalFromPose(poseMatrix, viewerPos) {
     ui.previewEnter.style.display = 'block';
   }
 }
+function makeManualPlacementMatrix(viewer) {
+  // Fallback for WebXR implementations that start immersive-ar but do not expose
+  // the hit-test feature. The point is estimated once, then remains fixed in the
+  // session's tracked reference space (it is not a screen-space overlay).
+  const horizontal = viewer.direction.clone();
+  horizontal.y = 0;
+  if (horizontal.lengthSq() < 0.0001) horizontal.set(0, 0, -1);
+  horizontal.normalize();
+  const point = viewer.position.clone().addScaledVector(horizontal, 1.65);
+  point.y = usingFloorSpace ? 0 : viewer.position.y - 1.25;
+  return new THREE.Matrix4().makeTranslation(point.x, point.y, point.z);
+}
 async function lockPortal() {
-  if (!latestHit || !refSpace || !latestHit.getPose(refSpace)) return;
-  const pose = latestHit.getPose(refSpace);
-  const viewer = lastViewer;
-  if (!viewer) return;
-  const poseMatrix = Array.from(pose.transform.matrix);
-  placePortalFromPose(poseMatrix, viewer.position);
-  // WebXR Anchors improve tracking corrections on browsers that implement them.
-  // If unavailable, the hit-test pose remains fixed in the session reference space.
-  if (typeof latestHit.createAnchor === 'function') {
+  if (!refSpace || !lastViewer) return;
+  let poseMatrix = null;
+  if (latestHit) {
+    const pose = latestHit.getPose(refSpace);
+    if (pose) poseMatrix = Array.from(pose.transform.matrix);
+  }
+  if (!poseMatrix && manualPlacement) {
+    poseMatrix = Array.from(makeManualPlacementMatrix(lastViewer).elements);
+  }
+  if (!poseMatrix) return;
+  placePortalFromPose(poseMatrix, lastViewer.position);
+  // Anchors are an enhancement only. The portal stays in the stable XR reference
+  // space even on browsers where the optional anchors feature is unavailable.
+  if (latestHit && typeof latestHit.createAnchor === 'function') {
     try { worldAnchor = await latestHit.createAnchor(); } catch (_) { worldAnchor = null; }
   }
 }
@@ -452,66 +471,76 @@ renderer.domElement.addEventListener('pointercancel', () => { dragging = false; 
 
 ui.start.addEventListener('click', async () => {
   ui.start.disabled = true;
-  ui.support.textContent = 'Requesting AR camera and surface tracking…';
+  ui.support.textContent = 'Requesting AR camera and world tracking…';
   try {
-    if (!navigator.xr) throw new Error('WebXR is not available. Open this HTTPS link in a compatible ARCore-supported Chrome browser.');
-    const supported = await navigator.xr.isSessionSupported('immersive-ar');
-    if (!supported) throw new Error('Immersive AR is not supported on this browser/device. Use a compatible Android phone with ARCore support and an up-to-date Chrome browser.');
+    if (!navigator.xr) throw new Error('WebXR is not available. Open this HTTPS link in a compatible Android Chrome browser with ARCore support.');
+    // Session support is checked on page load; requestSession must follow this tap directly.
     resetGame(); mode = 'ar';
 
-    // Feature negotiation: some Android WebXR implementations reject the whole
-    // configuration when DOM Overlay (or its dictionary) is not supported. Hit-test
-    // is the only feature this game truly needs for floor placement. Try DOM Overlay
-    // first, then retry with the minimal supported configuration.
-    const sessionConfigs = [
-      { requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay'], domOverlay: { root: $('#ui') } },
-      { requiredFeatures: ['hit-test'] }
+    // Keep the optional feature list small so unsupported extras cannot reject AR.
+    // Hit-test and DOM overlay are optional; retry with fewer features if needed.
+    const configs = [
+      { optionalFeatures: ['hit-test', 'dom-overlay'], domOverlay: { root: $('#ui') } },
+      { optionalFeatures: ['hit-test'] },
+      {}
     ];
-    let lastSessionError = null;
-    for (const config of sessionConfigs) {
+    let requestError = null;
+    for (const config of configs) {
       try {
         session = await navigator.xr.requestSession('immersive-ar', config);
         break;
-      } catch (requestError) {
-        lastSessionError = requestError;
-      }
+      } catch (err) { requestError = err; }
     }
     if (!session) {
-      const detail = lastSessionError?.message || 'Unknown WebXR session error';
-      throw new Error(`This browser rejected the AR session setup (${detail}). Update Chrome and Google Play Services for AR, then try again.`);
+      throw new Error(`The device rejected immersive AR itself (${requestError?.message || 'unknown session error'}). Check Chrome, ARCore support, camera permission, and Google Play Services for AR.`);
     }
     session.addEventListener('end', onSessionEnd, { once: true });
 
-    // Use a session-stable reference space. The hit-test pose supplies the real floor
-    // height; the portal and treasures then remain fixed in this space while tracking.
+    // 'local' is part of the default immersive session feature set, so it
+    // avoids requesting local-floor as an additional capability.
     renderer.xr.setReferenceSpaceType('local');
     await renderer.xr.setSession(session);
+    usingFloorSpace = false;
     refSpace = renderer.xr.getReferenceSpace();
-    if (!refSpace) throw new Error('AR started, but the browser did not provide a local reference space. Restart AR and try again.');
+    if (!refSpace) throw new Error('AR camera opened, but no stable tracking reference space was provided.');
     viewerSpace = await session.requestReferenceSpace('viewer');
+
     try {
       hitSource = await session.requestHitTestSource({ space: viewerSpace });
+      manualPlacement = false;
     } catch (hitError) {
-      throw new Error(`AR camera opened, but floor hit-testing is unavailable (${hitError?.message || 'unsupported feature'}). This device/browser needs WebXR hit-test support for accurate portal placement.`);
+      // Keep AR usable when the device/browser supports immersive-ar tracking but
+      // not hit-test. Portal position is estimated in world space on the first tap.
+      hitSource = null;
+      manualPlacement = true;
     }
+
     session.addEventListener('select', () => {
-      // Screen tap/controller select is the fallback control when DOM Overlay is not
-      // supported by the browser. The visible DOM buttons use the same functions.
-      if (!portalPlaced && latestHit && lastViewer) lockPortal();
+      // Screen tap/controller select is the fallback when DOM Overlay is missing.
+      if (!portalPlaced && lastViewer) lockPortal();
       else if (missionStarted && targetIndex >= 0) collectTarget();
     });
     showGameplayUI();
-    showMessage('Move slowly and aim at a flat floor. When the glowing floor reticle appears, tap LOCK PORTAL HERE.', 0);
-    ui.support.textContent = 'AR session active.';
+    if (manualPlacement) {
+      showMessage('Surface detection is unavailable on this browser. Aim toward a clear area, then tap PLACE PORTAL. The portal will stay fixed using AR world tracking; floor height is estimated.', 0);
+      ui.place.textContent = '✧  PLACE PORTAL HERE';
+      ui.place.style.display = 'block';
+    } else {
+      showMessage('Move slowly and aim at a flat floor. When the glowing floor reticle appears, tap LOCK PORTAL HERE.', 0);
+      ui.place.textContent = '✧  LOCK PORTAL HERE';
+    }
+    const activeFeatures = session.enabledFeatures ? Array.from(session.enabledFeatures) : [];
+    ui.support.textContent = manualPlacement
+      ? `AR session active · manual world placement mode${activeFeatures.length ? ` · ${activeFeatures.join(', ')}` : ''}.`
+      : 'AR session active · surface tracking ready.';
   } catch (error) {
-    // End a partially-created XR session without allowing its normal end handler
-    // to overwrite the actual setup error shown to the player.
     const errorMessage = error?.message || 'Could not start AR. Check camera permissions and try again.';
     if (session) {
       try { session.removeEventListener('end', onSessionEnd); } catch (_) {}
       try { await session.end(); } catch (_) {}
     }
     session = null; refSpace = null; viewerSpace = null; hitSource = null; worldAnchor = null;
+    manualPlacement = false; usingFloorSpace = false;
     ui.start.disabled = false;
     mode = 'menu';
     ui.panel.style.display = 'grid';
@@ -530,7 +559,7 @@ ui.exit.addEventListener('click', async () => {
 });
 function onSessionEnd() {
   if (hitSource) { try { hitSource.cancel(); } catch (_) {} }
-  hitSource = null; viewerSpace = null; refSpace = null; session = null;
+  hitSource = null; viewerSpace = null; refSpace = null; session = null; manualPlacement = false; usingFloorSpace = false;
   if (worldAnchor) { try { worldAnchor.delete(); } catch (_) {} }
   worldAnchor = null; mode = 'menu'; lastViewer = null;
   returnToMenu();
@@ -556,7 +585,7 @@ renderer.setAnimationLoop((time, frame) => {
         portal.updateMatrixWorld(true);
       }
     }
-    if (hitSource && !portalPlaced) {
+    if (!portalPlaced && hitSource) {
       const hits = frame.getHitTestResults(hitSource);
       latestHit = hits.length ? hits[0] : null;
       if (latestHit) {
@@ -568,6 +597,13 @@ renderer.setAnimationLoop((time, frame) => {
           ui.place.style.display = 'block';
         } else { reticle.visible = false; ui.place.style.display = 'none'; }
       } else { reticle.visible = false; ui.place.style.display = 'none'; }
+    } else if (!portalPlaced && manualPlacement && viewer) {
+      latestHit = null;
+      const manualPose = makeManualPlacementMatrix(viewer);
+      reticle.visible = true;
+      reticle.position.setFromMatrixPosition(manualPose);
+      reticle.position.y += 0.018;
+      ui.place.style.display = 'block';
     }
     if (portalPlaced && lastViewer) {
       maybeEnterPortal(lastViewer.position);
