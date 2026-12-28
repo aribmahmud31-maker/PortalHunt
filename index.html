@@ -458,35 +458,65 @@ ui.start.addEventListener('click', async () => {
     const supported = await navigator.xr.isSessionSupported('immersive-ar');
     if (!supported) throw new Error('Immersive AR is not supported on this browser/device. Use a compatible Android phone with ARCore support and an up-to-date Chrome browser.');
     resetGame(); mode = 'ar';
-    session = await navigator.xr.requestSession('immersive-ar', {
-      requiredFeatures: ['hit-test'],
-      optionalFeatures: ['dom-overlay', 'anchors'],
-      domOverlay: { root: $('#ui') }
-    });
-    // Use the mandatory, session-stable local space. Hit-test supplies the floor height,
-    // so this works even when a browser does not expose local-floor.
+
+    // Feature negotiation: some Android WebXR implementations reject the whole
+    // configuration when DOM Overlay (or its dictionary) is not supported. Hit-test
+    // is the only feature this game truly needs for floor placement. Try DOM Overlay
+    // first, then retry with the minimal supported configuration.
+    const sessionConfigs = [
+      { requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay'], domOverlay: { root: $('#ui') } },
+      { requiredFeatures: ['hit-test'] }
+    ];
+    let lastSessionError = null;
+    for (const config of sessionConfigs) {
+      try {
+        session = await navigator.xr.requestSession('immersive-ar', config);
+        break;
+      } catch (requestError) {
+        lastSessionError = requestError;
+      }
+    }
+    if (!session) {
+      const detail = lastSessionError?.message || 'Unknown WebXR session error';
+      throw new Error(`This browser rejected the AR session setup (${detail}). Update Chrome and Google Play Services for AR, then try again.`);
+    }
+    session.addEventListener('end', onSessionEnd, { once: true });
+
+    // Use a session-stable reference space. The hit-test pose supplies the real floor
+    // height; the portal and treasures then remain fixed in this space while tracking.
     renderer.xr.setReferenceSpaceType('local');
     await renderer.xr.setSession(session);
     refSpace = renderer.xr.getReferenceSpace();
-    if (!refSpace) throw new Error('Could not create the AR reference space. Please restart the AR session.');
+    if (!refSpace) throw new Error('AR started, but the browser did not provide a local reference space. Restart AR and try again.');
     viewerSpace = await session.requestReferenceSpace('viewer');
-    hitSource = await session.requestHitTestSource({ space: viewerSpace });
+    try {
+      hitSource = await session.requestHitTestSource({ space: viewerSpace });
+    } catch (hitError) {
+      throw new Error(`AR camera opened, but floor hit-testing is unavailable (${hitError?.message || 'unsupported feature'}). This device/browser needs WebXR hit-test support for accurate portal placement.`);
+    }
     session.addEventListener('select', () => {
+      // Screen tap/controller select is the fallback control when DOM Overlay is not
+      // supported by the browser. The visible DOM buttons use the same functions.
       if (!portalPlaced && latestHit && lastViewer) lockPortal();
       else if (missionStarted && targetIndex >= 0) collectTarget();
     });
-    session.addEventListener('end', onSessionEnd, { once: true });
     showGameplayUI();
     showMessage('Move slowly and aim at a flat floor. When the glowing floor reticle appears, tap LOCK PORTAL HERE.', 0);
     ui.support.textContent = 'AR session active.';
   } catch (error) {
+    // End a partially-created XR session without allowing its normal end handler
+    // to overwrite the actual setup error shown to the player.
+    const errorMessage = error?.message || 'Could not start AR. Check camera permissions and try again.';
+    if (session) {
+      try { session.removeEventListener('end', onSessionEnd); } catch (_) {}
+      try { await session.end(); } catch (_) {}
+    }
+    session = null; refSpace = null; viewerSpace = null; hitSource = null; worldAnchor = null;
     ui.start.disabled = false;
     mode = 'menu';
     ui.panel.style.display = 'grid';
     ui.exit.style.display = 'none';
-    ui.support.textContent = error?.message || 'Could not start AR. Check permissions and try again.';
-    if (session) { try { await session.end(); } catch (_) {} }
-    session = null; refSpace = null; viewerSpace = null; hitSource = null;
+    ui.support.textContent = errorMessage;
   }
 });
 
@@ -567,8 +597,8 @@ window.addEventListener('visibilitychange', () => { if (document.hidden && sessi
 if (navigator.xr?.isSessionSupported) {
   navigator.xr.isSessionSupported('immersive-ar').then(ok => {
     ui.support.textContent = ok
-      ? 'AR support detected. For room-locked placement, grant camera access and use a flat, well-lit floor.'
-      : 'This browser/device does not report immersive AR support. The 3D preview still works; try a compatible ARCore Android device/browser for real anchoring.';
+      ? 'AR mode detected. Floor placement additionally requires WebXR hit-test support. Use Chrome with Google Play Services for AR updated.'
+      : 'This browser/device does not report immersive AR support. Try updated Chrome on an ARCore-compatible Android device; the 3D preview is still available.';
     ui.start.disabled = !ok;
   }).catch(() => { ui.support.textContent = 'AR support check failed. The 3D preview is available.'; ui.start.disabled = true; });
 } else {
