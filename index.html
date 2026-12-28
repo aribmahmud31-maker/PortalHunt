@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>Portal Hunt AR</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#090e20;color:white;font:15px system-ui;overflow:hidden}button{font:inherit;cursor:pointer;color:white;border:0;border-radius:15px;padding:15px 20px;background:#7257ff;font-weight:700}#camera,#view{position:fixed;inset:0;width:100%;height:100%}#camera{object-fit:cover;z-index:0}#view{touch-action:none;z-index:1}#ui{z-index:2}#panel{z-index:3}#ui{position:fixed;inset:0;pointer-events:none;padding:20px;padding-top:max(20px,env(safe-area-inset-top));display:flex;flex-direction:column;align-items:center;gap:10px}#ui button,#panel{pointer-events:auto}#panel{position:fixed;inset:0;background:linear-gradient(150deg,#131936,#070b17);display:grid;place-content:center;text-align:center;padding:28px;gap:14px}#panel h1{font-size:clamp(32px,8vw,60px);margin:0;letter-spacing:-2px}#panel p{max-width:440px;line-height:1.5;color:#c4c9e2;margin:0 auto}#panel button{width:min(100%,350px);margin:auto}#score{background:#11182acc;border:1px solid #ffffff33;border-radius:30px;padding:10px 20px;font-weight:800}#message{background:#11182acc;border-radius:12px;padding:10px;text-align:center;max-width:90%}#collect{margin-top:auto;margin-bottom:max(30px,env(safe-area-inset-bottom));background:#e5a51d;color:#18101b;display:none}#close{position:absolute;right:12px;bottom:12px;background:#26304b;display:none;pointer-events:auto}small{color:#aab5d7}
+</style></head><body>
+<video id="camera" autoplay playsinline muted></video>
+<div id="ui"><div id="score" hidden>✦ <span id="count">0</span> / 5</div><div id="message" hidden></div><button id="collect">Collect treasure</button><button id="close">Exit</button></div>
+<div id="panel"><small>PORTAL HUNT AR • v0.1</small><h1>Find the<br><span style="color:#aa92ff">Treasure</span></h1><p>Open a magical portal in your surroundings and collect five treasures. Play in a clear, safe indoor space.</p><button id="start">Start real AR</button><button id="cameraBtn" style="background:#283254">Camera overlay mode</button><button id="preview" style="background:transparent;border:1px solid #ffffff44">3D preview without camera</button><small id="error">Checking AR support…</small></div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+const $=s=>document.querySelector(s);
+const scene=new THREE.Scene();
+const camera=new THREE.PerspectiveCamera(60,innerWidth/innerHeight,.01,50);
+const renderer=new THREE.WebGLRenderer({alpha:true,antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));renderer.setSize(innerWidth,innerHeight);
+renderer.setClearColor(0x000000,0);document.body.appendChild(renderer.domElement);renderer.domElement.id='view';
+renderer.xr.enabled=true;
+scene.add(new THREE.HemisphereLight(0xffffff,0x403366,2));
+const light=new THREE.DirectionalLight(0xffffff,2);light.position.set(2,4,3);scene.add(light);
+const purple=new THREE.MeshStandardMaterial({color:0x6544dd,emissive:0x30177d,emissiveIntensity:.6,metalness:.45,roughness:.3});
+const gold=new THREE.MeshStandardMaterial({color:0xffc34a,emissive:0x613000,metalness:.6,roughness:.25});
+const cyan=new THREE.MeshBasicMaterial({color:0x73e8ff,transparent:true,opacity:.6,side:THREE.DoubleSide});
+function mesh(geo,mat,x,y,z,parent){const m=new THREE.Mesh(geo,mat);m.position.set(x,y,z);parent.add(m);return m}
+const portal=new THREE.Group();portal.visible=false;scene.add(portal);
+mesh(new THREE.TorusGeometry(.46,.075,12,64),purple,0,.57,0,portal);
+mesh(new THREE.CircleGeometry(.43,48),cyan,0,.57,-.03,portal);
+mesh(new THREE.CylinderGeometry(.58,.58,.05,40),purple,0,.03,0,portal);
+const treasure=new THREE.Group();portal.add(treasure);
+mesh(new THREE.BoxGeometry(.32,.22,.24),purple,0,0,0,treasure);
+mesh(new THREE.BoxGeometry(.34,.1,.26),gold,0,.16,0,treasure);
+mesh(new THREE.BoxGeometry(.06,.28,.04),gold,0,.08,.125,treasure);
+for(let i=0;i<8;i++){const a=i*Math.PI/4;mesh(new THREE.OctahedronGeometry(.035),gold,Math.cos(a)*.46,.57+Math.sin(a)*.46,.03,portal)}
+const reticle=new THREE.Mesh(new THREE.RingGeometry(.09,.12,32),new THREE.MeshBasicMaterial({color:0xffffff,side:THREE.DoubleSide}));reticle.rotation.x=-Math.PI/2;reticle.visible=false;scene.add(reticle);
+let mode='',session=null,viewer=null,hit=null,requested=false,placed=false,score=0,stream=null;
+const spots=[[0,0],[.4,.1],[-.35,.2],[.2,-.2],[-.2,-.15]];
+function message(s){$('#message').textContent=s}
+function hud(on){$('#panel').style.display=on?'none':'grid';$('#score').hidden=!on;$('#message').hidden=!on;$('#close').style.display=on?'block':'none';$('#collect').style.display=on&&placed?'block':'none'}
+function reset(){score=0;placed=false;$('#count').textContent=0;portal.visible=false;reticle.visible=false;treasure.position.set(0,0,0)}
+function place(pos){portal.position.copy(pos);portal.visible=true;placed=true;reticle.visible=false;$('#collect').style.display='block';message('Portal opened! Collect the glowing treasure.')}
+function collect(){if(!placed||score>=5)return;score++;$('#count').textContent=score;if(score===5){message('🎉 You won! All treasures collected.');$('#collect').textContent='Play again';return}treasure.position.set(spots[score][0],0,spots[score][1]);message('Treasure '+score+' collected! Find the next one.')}
+$('#collect').onclick=()=>{if(score===5){reset();if(mode!=='xr')place(new THREE.Vector3(0,-.7,-1.8));else message('Point at the floor and tap to place the portal again.')}else collect()};
+$('#start').onclick=async()=>{try{reset();mode='xr';session=await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['hit-test'],optionalFeatures:['dom-overlay'],domOverlay:{root:$('#ui')}});await renderer.xr.setSession(session);viewer=await session.requestReferenceSpace('viewer');hit=await session.requestHitTestSource({space:viewer});session.addEventListener('select',()=>{if(!placed&&reticle.visible)place(reticle.position.clone());else if(placed)collect()});session.addEventListener('end',end);hud(true);message('Move your phone slowly. Point at the floor and tap to place the portal.')}catch(e){$('#error').textContent='AR unavailable: '+e.message}};
+async function overlay(useCamera){reset();mode=useCamera?'camera':'preview';if(useCamera){try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});$('#camera').srcObject=stream;await $('#camera').play()}catch(e){$('#error').textContent='Camera unavailable. Use HTTPS and allow camera permission.';return}}camera.position.set(0,0,0);camera.lookAt(0,0,-1);place(new THREE.Vector3(0,-.7,-1.8));hud(true);message(useCamera?'Camera overlay: portal stays centered, not anchored to the room.':'3D preview: collect five treasures.')}
+$('#cameraBtn').onclick=()=>overlay(true);$('#preview').onclick=()=>overlay(false);
+function end(){if(hit)hit.cancel();hit=null;requested=false;session=null;if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}$('#camera').srcObject=null;hud(false);reset()}
+$('#close').onclick=()=>{if(session)session.end();else end()};
+if(navigator.xr){navigator.xr.isSessionSupported('immersive-ar').then(ok=>{$('#error').textContent=ok?'Real AR available on this browser.':'Real AR not supported. Try camera overlay or preview.';$('#start').disabled=!ok}).catch(()=>{$('#error').textContent='AR support could not be checked.'})}else{$('#error').textContent='WebXR unavailable. Camera overlay and preview may still work.';$('#start').disabled=true}
+renderer.setAnimationLoop((t,frame)=>{if(frame&&hit&&!placed){const ref=renderer.xr.getReferenceSpace();const pose=frame.getHitTestResults(hit)[0]?.getPose(ref);reticle.visible=!!pose;if(pose)reticle.position.setFromMatrixPosition(new THREE.Matrix4().fromArray(pose.transform.matrix))}if(portal.visible){portal.children[1].material.opacity=.45+.15*Math.sin(t*.003);treasure.position.y=.3+Math.sin(t*.003)*.04;treasure.rotation.y=t*.001}renderer.render(scene,camera)});
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+</script></body></html>
